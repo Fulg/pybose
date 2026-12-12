@@ -841,6 +841,8 @@ def test_get_browser_login_url_uses_a_new_verifier_each_time():
         "  bosemusic://auth/callback?code=abc.def-123  ",
         "?code=abc.def-123",
         "abc.def-123",
+        '"abc.def-123"',
+        "'abc.def-123'\n",
     ],
 )
 def test_authorization_code_from_redirect(redirect):
@@ -854,6 +856,7 @@ def test_authorization_code_from_redirect(redirect):
         ("bosemusic://auth/callback?state=x", "No authorization code"),
         ("https://example.com/not a code", "No authorization code"),
         ("", "No authorization code"),
+        ("undefined", "No authorization code"),
     ],
 )
 def test_authorization_code_from_redirect_rejects(redirect, message):
@@ -911,3 +914,12 @@ def test_finish_browser_login_can_be_retried_after_a_failed_bose_exchange():
         with pytest.raises(BoseAuthUnavailableError):
             auth.finish_browser_login("bosemusic://auth/callback?code=abc")
     assert auth._browser_login_verifier == verifier
+
+
+def test_get_browser_login_url_can_ask_for_the_code_in_a_page():
+    from urllib.parse import urlparse, parse_qs
+
+    auth = BoseAuth()
+    assert "response_mode" not in parse_qs(urlparse(auth.get_browser_login_url()).query)
+    query = parse_qs(urlparse(auth.get_browser_login_url(form_post=True)).query)
+    assert query["response_mode"] == ["form_post"]

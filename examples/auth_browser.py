@@ -9,11 +9,15 @@ app can open. The script catches that redirect itself, so there is nothing to co
     python examples/auth_browser.py [--browser firefox|chromium]
 
 Without Playwright, or with --manual, you do it by hand instead: open the printed
-URL in a private browser window, and copy the address of the last redirect
-(the Location header in the developer tools' Network tab) into the prompt.
-That address is longer than a terminal normally accepts on one line (1024
-characters on macOS). Importing readline lifts that limit; as a fallback, copy the
-address and press Enter on an empty line to read it from the clipboard (macOS).
+URL in a private browser window and sign in. The browser then stays on a blank
+page. Open the developer tools, go to the Console and run
+
+    copy(document.forms[0].code.value)
+
+and paste the result into the prompt. The code is longer than a terminal normally
+accepts on one line (1024 characters on macOS). Importing readline lifts that
+limit; as a fallback, copy the code and press Enter on an empty line to read it
+from the clipboard (macOS).
 """
 import argparse
 import json
@@ -75,8 +79,7 @@ def capture_redirect(
 
 def read_redirect() -> str:
     redirect = input(
-        "Paste the bosemusic://auth/callback?code=... address\n"
-        "(or press Enter to read it from the clipboard): "
+        "Paste the code (or press Enter to read it from the clipboard): "
     ).strip()
     if not redirect and sys.platform == "darwin":
         redirect = subprocess.run(
@@ -124,8 +127,13 @@ def main() -> None:
                 sys.exit("The window was closed before the sign-in finished.")
 
     if redirect is None:
+        # Have Bose put the code on a page, where it is easy to copy.
+        login_url = bose_auth.get_browser_login_url(form_post=True)
         print("Open this URL in a private browser window and sign in:\n")
         print(login_url)
+        print()
+        print("Afterwards the page stays blank. Open the developer tools, go to the")
+        print("Console and run:  copy(document.forms[0].code.value)")
         print()
         redirect = read_redirect()
 

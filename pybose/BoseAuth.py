@@ -939,7 +939,7 @@ class BoseAuth:
             "bose_person_id": self._control_token.get("bosePersonID", ""),
         }
 
-    def get_browser_login_url(self) -> str:
+    def get_browser_login_url(self, form_post: bool = False) -> str:
         """
         Start a sign-in that happens in a web browser.
 
@@ -947,8 +947,15 @@ class BoseAuth:
         "Sign in with Apple" or "Sign in with Google". Open the returned URL in a
         browser and sign in the way you do in the Bose app. At the end the browser
         is sent to ``bosemusic://auth/callback?code=...``, which it cannot open.
-        Copy that address (it is visible in the address bar or in the browser's
-        network tab) and pass it to :meth:`finish_browser_login`.
+        Copy that address (it is visible in the network tab of the browser's
+        developer tools) and pass it to :meth:`finish_browser_login`.
+
+        Args:
+            form_post (bool): Have Bose hand the code over in a page instead of a
+                redirect. The browser then stays on a blank page whose only form
+                field, ``code``, holds the code: run
+                ``copy(document.forms[0].code.value)`` in the developer tools'
+                console and pass what it copies to :meth:`finish_browser_login`.
 
         Returns:
             str: The URL to open in a browser.
@@ -965,6 +972,8 @@ class BoseAuth:
             "redirect_uri": _B2C_REDIRECT_URI,
             "ui_locales": "en-us",
         }
+        if form_post:
+            params["response_mode"] = "form_post"
         return (
             f"{_B2C_BASE_URL}/{_B2C_TENANT}/oauth2/v2.0/authorize?{urlencode(params)}"
         )
@@ -972,13 +981,20 @@ class BoseAuth:
     @staticmethod
     def _authorization_code_from_redirect(redirect: str) -> str:
         """Return the authorization code in a sign-in redirect URL (or a bare code)."""
-        redirect = redirect.strip()
+        # Quotes come along when the value is copied from a console's output.
+        redirect = redirect.strip().strip("\"'`").strip()
         if "code=" not in redirect and "error=" not in redirect:
-            # Not a URL: take it as the code itself.
-            if not redirect or re.search(r"[\s?&=:/]", redirect):
+            # Not a URL: take it as the code itself. A form that was not filled in
+            # (a failed sign-in) reads as undefined in a console.
+            if (
+                not redirect
+                or redirect in ("undefined", "null")
+                or re.search(r"[\s?&=:/]", redirect)
+            ):
                 raise BoseAuthRejectedError(
-                    "No authorization code found. Paste the full address the browser "
-                    "was sent to, starting with bosemusic://auth/callback"
+                    "No authorization code found. Paste the code, or the full "
+                    "address the browser was sent to, starting with "
+                    "bosemusic://auth/callback"
                 )
             return redirect
 
