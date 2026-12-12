@@ -22,11 +22,19 @@ import base64
 import secrets
 import re
 from typing import TypedDict, Optional, Dict, Any, cast
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode
 
 from .BoseCloudResponse import BoseApiProduct
 
 _LOGGER = logging.getLogger(__name__)
+
+# Azure AD B2C settings of the Bose mobile app sign-in flow.
+_B2C_BASE_URL = "https://myboseid.bose.com"
+_B2C_TENANT = "boseprodb2c.onmicrosoft.com"
+_B2C_POLICY = "B2C_1A_MBI_SUSI"
+_B2C_CLIENT_ID = "e284648d-3009-47eb-8e74-670c5330ae54"
+_B2C_REDIRECT_URI = "bosemusic://auth/callback"
+_B2C_SCOPE = f"openid email profile offline_access {_B2C_CLIENT_ID}"
 
 
 class BoseAuthError(ValueError):
@@ -206,6 +214,8 @@ class BoseAuth:
         self._azure_refresh_token: Optional[str] = None
         self._email: Optional[str] = None
         self._password: Optional[str] = None
+        # PKCE verifier of the latest browser sign-in link, if one was requested.
+        self._browser_login_verifier: Optional[str] = None
         self._session: requests.Session = requests.Session()
         # Why the last email/password login failed, for a meaningful error.
         self._login_failure: Optional[Dict[str, Any]] = None
@@ -433,12 +443,12 @@ class BoseAuth:
         self._login_failure = None
 
         # Configuration - using mobile app flow for Bose API compatibility
-        base_url = "https://myboseid.bose.com"
-        tenant = "boseprodb2c.onmicrosoft.com"
-        policy = "B2C_1A_MBI_SUSI"
-        client_id = "e284648d-3009-47eb-8e74-670c5330ae54"
-        redirect_uri = "bosemusic://auth/callback"
-        scope = f"openid email profile offline_access {client_id}"
+        base_url = _B2C_BASE_URL
+        tenant = _B2C_TENANT
+        policy = _B2C_POLICY
+        client_id = _B2C_CLIENT_ID
+        redirect_uri = _B2C_REDIRECT_URI
+        scope = _B2C_SCOPE
 
         # Generate PKCE
         code_verifier, code_challenge = self._generate_pkce()
@@ -613,44 +623,58 @@ class BoseAuth:
 
             # Step 6: Exchange code for tokens
             self._login_failure = {"step": "token"}
-            token_url = f"{base_url}/{tenant}/oauth2/v2.0/token"
-            token_params = {"p": policy}
-            token_data = {
-                "client_id": client_id,
-                "code_verifier": code_verifier,
-                "grant_type": "authorization_code",
-                "scope": scope,
-                "redirect_uri": redirect_uri,
-                "code": auth_code,
-            }
-            token_headers = {
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Origin": "https://www.bose.de",
-                "Referer": "https://www.bose.de/",
-            }
-
-            response = self._session.post(
-                token_url,
-                params=token_params,
-                data=token_data,
-                headers=token_headers,
-                allow_redirects=False,
-            )
-
-            if response.status_code != 200:
-                _LOGGER.error(f"Token exchange failed: {response.status_code}")
-                _LOGGER.error(f"Response: {response.text}")
+            tokens = self._exchange_authorization_code(auth_code, code_verifier)
+            if tokens is None:
                 return None
-
-            tokens: AzureADB2CTokenResponse = cast(
-                AzureADB2CTokenResponse, response.json()
-            )
             _LOGGER.debug("Azure AD B2C authentication successful")
             return tokens
 
         except Exception as e:
             _LOGGER.error(f"Error during Azure AD B2C authentication: {e}")
             return None
+
+    def _exchange_authorization_code(
+        self, auth_code: str, code_verifier: str
+    ) -> Optional[AzureADB2CTokenResponse]:
+        """
+        Exchange an Azure AD B2C authorization code for Azure AD B2C tokens.
+
+        Args:
+            auth_code (str): The authorization code from the sign-in redirect.
+            code_verifier (str): The PKCE code verifier the sign-in started with.
+
+        Returns:
+            Optional[AzureADB2CTokenResponse]: The tokens, or None if Bose refused the code.
+        """
+        token_url = f"{_B2C_BASE_URL}/{_B2C_TENANT}/oauth2/v2.0/token"
+        token_data = {
+            "client_id": _B2C_CLIENT_ID,
+            "code_verifier": code_verifier,
+            "grant_type": "authorization_code",
+            "scope": _B2C_SCOPE,
+            "redirect_uri": _B2C_REDIRECT_URI,
+            "code": auth_code,
+        }
+        token_headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": "https://www.bose.de",
+            "Referer": "https://www.bose.de/",
+        }
+
+        response = self._session.post(
+            token_url,
+            params={"p": _B2C_POLICY},
+            data=token_data,
+            headers=token_headers,
+            allow_redirects=False,
+        )
+
+        if response.status_code != 200:
+            _LOGGER.error(f"Token exchange failed: {response.status_code}")
+            _LOGGER.error(f"Response: {response.text}")
+            return None
+
+        return cast(AzureADB2CTokenResponse, response.json())
 
     def _exchange_id_token_for_bose_tokens(self, id_token: str) -> RawControlToken:
         """
@@ -913,6 +937,105 @@ class BoseAuth:
             "access_token": self._control_token.get("access_token", ""),
             "refresh_token": self._control_token.get("refresh_token", ""),
             "bose_person_id": self._control_token.get("bosePersonID", ""),
+        }
+
+    def get_browser_login_url(self) -> str:
+        """
+        Start a sign-in that happens in a web browser.
+
+        Use this for accounts that have no password, such as accounts created with
+        "Sign in with Apple" or "Sign in with Google". Open the returned URL in a
+        browser and sign in the way you do in the Bose app. At the end the browser
+        is sent to ``bosemusic://auth/callback?code=...``, which it cannot open.
+        Copy that address (it is visible in the address bar or in the browser's
+        network tab) and pass it to :meth:`finish_browser_login`.
+
+        Returns:
+            str: The URL to open in a browser.
+        """
+        code_verifier, code_challenge = self._generate_pkce()
+        self._browser_login_verifier = code_verifier
+        params = {
+            "p": _B2C_POLICY,
+            "response_type": "code",
+            "client_id": _B2C_CLIENT_ID,
+            "scope": _B2C_SCOPE,
+            "code_challenge_method": "S256",
+            "code_challenge": code_challenge,
+            "redirect_uri": _B2C_REDIRECT_URI,
+            "ui_locales": "en-us",
+        }
+        return (
+            f"{_B2C_BASE_URL}/{_B2C_TENANT}/oauth2/v2.0/authorize?{urlencode(params)}"
+        )
+
+    @staticmethod
+    def _authorization_code_from_redirect(redirect: str) -> str:
+        """Return the authorization code in a sign-in redirect URL (or a bare code)."""
+        redirect = redirect.strip()
+        if "code=" not in redirect and "error=" not in redirect:
+            # Not a URL: take it as the code itself.
+            if not redirect or re.search(r"[\s?&=:/]", redirect):
+                raise BoseAuthRejectedError(
+                    "No authorization code found. Paste the full address the browser "
+                    "was sent to, starting with bosemusic://auth/callback"
+                )
+            return redirect
+
+        parsed = urlparse(redirect)
+        query = parse_qs(parsed.query or parsed.fragment or redirect.lstrip("?#"))
+        if "error" in query:
+            description = query.get("error_description", [""])[0]
+            raise BoseAuthRejectedError(
+                f"Bose sign-in failed: {query['error'][0]} {description}".strip()
+            )
+        code = query.get("code", [None])[0]
+        if not code:
+            raise BoseAuthRejectedError("No authorization code found in the address.")
+        return code
+
+    def finish_browser_login(self, redirect: str) -> ControlToken:
+        """
+        Finish a sign-in started with :meth:`get_browser_login_url`.
+
+        Args:
+            redirect (str): The ``bosemusic://auth/callback?code=...`` address the
+                browser was sent to after signing in (the bare code also works).
+
+        Returns:
+            ControlToken: A dictionary containing the access token, refresh token, and Bose person ID.
+
+        Raises:
+            BoseAuthRejectedError: If the sign-in was not started, the address holds no
+                code, or Bose refused the code (codes are single use and expire quickly).
+            BoseAuthUnavailableError: If the Bose services could not be reached or failed.
+        """
+        code_verifier = self._browser_login_verifier
+        if code_verifier is None:
+            raise BoseAuthRejectedError(
+                "No browser sign-in started. Call get_browser_login_url() first."
+            )
+        auth_code = self._authorization_code_from_redirect(redirect)
+
+        try:
+            azure_tokens = self._exchange_authorization_code(auth_code, code_verifier)
+        except Exception as e:
+            raise BoseAuthUnavailableError(
+                f"Failed to exchange the authorization code: {e}"
+            ) from e
+        if azure_tokens is None:
+            raise BoseAuthRejectedError(
+                "Bose refused the authorization code. It can be used once and expires "
+                "quickly: start again with get_browser_login_url()."
+            )
+        # Store Azure refresh token for later use (token refresh needs no password)
+        self._azure_refresh_token = azure_tokens.get("refresh_token")
+        bose_tokens = self._exchange_id_token_for_bose_tokens(azure_tokens["id_token"])
+        self._control_token = bose_tokens
+        return {
+            "access_token": bose_tokens.get("access_token", ""),
+            "refresh_token": bose_tokens.get("refresh_token", ""),
+            "bose_person_id": bose_tokens.get("bosePersonID", ""),
         }
 
     def getControlToken(

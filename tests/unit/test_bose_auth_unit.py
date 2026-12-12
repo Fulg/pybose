@@ -798,3 +798,116 @@ def test_password_step_sends_the_prefilled_read_only_fields(password_page, expec
     password_post = mock_post.call_args_list[1]
     assert password_post.kwargs["data"] == expected
     assert list(password_post.kwargs["data"]) == list(expected)
+
+
+# --- Tests for the browser sign-in (accounts without a password) ---
+def _token_response(status_code=200, body=None):
+    response = MagicMock()
+    response.status_code = status_code
+    response.json.return_value = body if body is not None else {
+        "id_token": "id", "refresh_token": "azure_refresh"
+    }
+    response.text = ""
+    return response
+
+
+def test_get_browser_login_url_has_pkce_and_app_redirect():
+    from urllib.parse import urlparse, parse_qs
+
+    auth = BoseAuth()
+    url = auth.get_browser_login_url()
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    assert parsed.netloc == "myboseid.bose.com"
+    assert parsed.path.endswith("/oauth2/v2.0/authorize")
+    assert query["p"] == ["B2C_1A_MBI_SUSI"]
+    assert query["redirect_uri"] == ["bosemusic://auth/callback"]
+    assert query["code_challenge_method"] == ["S256"]
+    assert auth._browser_login_verifier is not None
+
+
+def test_get_browser_login_url_uses_a_new_verifier_each_time():
+    auth = BoseAuth()
+    auth.get_browser_login_url()
+    first = auth._browser_login_verifier
+    auth.get_browser_login_url()
+    assert auth._browser_login_verifier != first
+
+
+@pytest.mark.parametrize(
+    "redirect",
+    [
+        "bosemusic://auth/callback?code=abc.def-123&state=x",
+        "  bosemusic://auth/callback?code=abc.def-123  ",
+        "?code=abc.def-123",
+        "abc.def-123",
+    ],
+)
+def test_authorization_code_from_redirect(redirect):
+    assert BoseAuth._authorization_code_from_redirect(redirect) == "abc.def-123"
+
+
+@pytest.mark.parametrize(
+    "redirect, message",
+    [
+        ("bosemusic://auth/callback?error=access_denied&error_description=Nope", "access_denied Nope"),
+        ("bosemusic://auth/callback?state=x", "No authorization code"),
+        ("https://example.com/not a code", "No authorization code"),
+        ("", "No authorization code"),
+    ],
+)
+def test_authorization_code_from_redirect_rejects(redirect, message):
+    with pytest.raises(BoseAuthRejectedError, match=message):
+        BoseAuth._authorization_code_from_redirect(redirect)
+
+
+def test_finish_browser_login_requires_a_started_login():
+    with pytest.raises(BoseAuthRejectedError, match="get_browser_login_url"):
+        BoseAuth().finish_browser_login("bosemusic://auth/callback?code=abc")
+
+
+def test_finish_browser_login_success():
+    auth = BoseAuth()
+    auth.get_browser_login_url()
+    verifier = auth._browser_login_verifier
+    bose_tokens = {"access_token": "a", "refresh_token": "r", "bosePersonID": "p"}
+    with patch.object(auth._session, "post", return_value=_token_response()) as post, \
+         patch.object(auth, "_exchange_id_token_for_bose_tokens", return_value=bose_tokens) as exchange:
+        token = auth.finish_browser_login("bosemusic://auth/callback?code=abc")
+
+    assert token == {"access_token": "a", "refresh_token": "r", "bose_person_id": "p"}
+    sent = post.call_args.kwargs["data"]
+    assert sent["code"] == "abc"
+    assert sent["code_verifier"] == verifier
+    assert sent["grant_type"] == "authorization_code"
+    exchange.assert_called_once_with("id")
+    # The refresh token is kept, so later refreshes need no browser
+    assert auth.get_azure_refresh_token() == "azure_refresh"
+    assert auth.getCachedToken()["access_token"] == "a"
+
+
+def test_finish_browser_login_refused_code():
+    auth = BoseAuth()
+    auth.get_browser_login_url()
+    with patch.object(auth._session, "post", return_value=_token_response(400)):
+        with pytest.raises(BoseAuthRejectedError, match="refused the authorization code"):
+            auth.finish_browser_login("bosemusic://auth/callback?code=used")
+
+
+def test_finish_browser_login_network_error():
+    auth = BoseAuth()
+    auth.get_browser_login_url()
+    with patch.object(auth._session, "post", side_effect=requests.ConnectionError("down")):
+        with pytest.raises(BoseAuthUnavailableError):
+            auth.finish_browser_login("bosemusic://auth/callback?code=abc")
+
+
+def test_finish_browser_login_can_be_retried_after_a_failed_bose_exchange():
+    auth = BoseAuth()
+    auth.get_browser_login_url()
+    verifier = auth._browser_login_verifier
+    with patch.object(auth._session, "post", return_value=_token_response()), \
+         patch.object(auth, "_exchange_id_token_for_bose_tokens", side_effect=BoseAuthUnavailableError("down")):
+        with pytest.raises(BoseAuthUnavailableError):
+            auth.finish_browser_login("bosemusic://auth/callback?code=abc")
+    assert auth._browser_login_verifier == verifier

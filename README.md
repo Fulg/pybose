@@ -82,6 +82,22 @@ token["bose_person_id"]
 
 `getControlToken` returns the stored token while it is valid, refreshes it when it has expired, and only signs in with the email and password when it has to. Pass `forceNew=True` to always sign in again.
 
+#### Signing in without a password (Apple, Google, ...)
+
+If you created your Bose account with "Sign in with Apple" (or similar), you have no password to give to `getControlToken`. Sign in in a browser instead:
+
+```python
+auth = BoseAuth()
+print(auth.get_browser_login_url())   # open this in a browser and sign in
+token = auth.finish_browser_login(input("Paste the address: "))
+```
+
+Run `examples/auth_browser.py`: it opens a browser window, you sign in with Apple, and the script catches the redirect itself. This needs `pip install playwright` and `playwright install firefox` (or `chromium`, via `--browser chromium`).
+
+Without Playwright, or with `--manual`, you copy the redirect yourself. At the end of the sign-in the browser is sent to `bosemusic://auth/callback?code=...`, an address meant for the Bose app, so the browser shows an error or asks what to open. Copy that full address (the `Location` header of the last redirect in the Network tab of the developer tools) and pass it to `finish_browser_login`. The code in it works once and expires within minutes. The address is over 1,000 characters long, more than a plain `input()` accepts in a macOS terminal, so `import readline` first or read it from the clipboard instead of typing it. Use a private browser window for each attempt, since leftover sign-in cookies make a second attempt fail with "Bad Request".
+
+You only need to do this once: store the tokens as described below and `do_token_refresh()` renews them without a browser.
+
 #### Keeping and refreshing the token
 
 The access token is a JWT with a limited lifetime. To avoid signing in with the password every time, store the tokens and restore them later:
